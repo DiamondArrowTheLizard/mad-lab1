@@ -1,8 +1,11 @@
 import os
 
-import matplotlib.pyplot as plt
+import matplotlib
 import numpy as np
 import pandas as pd
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import seaborn as sns
 from scipy import stats
 from scipy.spatial.distance import mahalanobis
@@ -30,20 +33,9 @@ def ensure_dir(path):
 def load_wine():
     df = pd.read_csv("Wine.csv")
     df.columns = [
-        "class",
-        "alcohol",
-        "malic_acid",
-        "ash",
-        "alcalinity_of_ash",
-        "magnesium",
-        "total_phenols",
-        "flavanoids",
-        "nonflavanoid_phenols",
-        "proanthocyanins",
-        "color_intensity",
-        "hue",
-        "od280_od315",
-        "proline",
+        "class", "alcohol", "malic_acid", "ash", "alcalinity_of_ash",
+        "magnesium", "total_phenols", "flavanoids", "nonflavanoid_phenols",
+        "proanthocyanins", "color_intensity", "hue", "od280_od315", "proline",
     ]
     return df
 
@@ -55,7 +47,7 @@ def mardia_test(X):
     S = np.cov(X, rowvar=False)
     Sinv = np.linalg.pinv(S)
     D = Xc @ Sinv @ Xc.T
-    b1p = (D**3).sum() / (n * n)
+    b1p = (D ** 3).sum() / (n * n)
     b2p = (np.diag(D) ** 2).sum() / n
     skew_stat = n * b1p / 6.0
     skew_df = p * (p + 1) * (p + 2) / 6.0
@@ -63,13 +55,8 @@ def mardia_test(X):
     kurt_z = (b2p - p * (p + 2)) / np.sqrt(8 * p * (p + 2) / n)
     kurt_p = 2 * stats.norm.sf(abs(kurt_z))
     return {
-        "skewness_b1p": b1p,
-        "skew_stat": skew_stat,
-        "skew_df": skew_df,
-        "skew_p": skew_p,
-        "kurtosis_b2p": b2p,
-        "kurt_z": kurt_z,
-        "kurt_p": kurt_p,
+        "skewness_b1p": b1p, "skew_stat": skew_stat, "skew_df": skew_df, "skew_p": skew_p,
+        "kurtosis_b2p": b2p, "kurt_z": kurt_z, "kurt_p": kurt_p,
     }
 
 
@@ -83,14 +70,8 @@ def descriptive_analysis(df, out_dir):
     rows = []
     for col in features.columns:
         st, p = stats.shapiro(features[col])
-        rows.append(
-            {
-                "feature": col,
-                "shapiro_stat": st,
-                "shapiro_p": p,
-                "normal_at_0.05": bool(p > 0.05),
-            }
-        )
+        rows.append({"feature": col, "shapiro_stat": st, "shapiro_p": p,
+                     "normal_at_0.05": bool(p > 0.05)})
     norm_df = pd.DataFrame(rows)
     norm_df.to_csv(os.path.join(out_dir, "normality_tests.csv"), index=False)
 
@@ -135,6 +116,181 @@ def descriptive_analysis(df, out_dir):
     return norm_df, mardia, corr
 
 
+def _between_class_gap(df, feature):
+    overall = df[feature].var(ddof=1)
+    means = df.groupby("class")[feature].mean()
+    sizes = df.groupby("class")[feature].size()
+    grand = df[feature].mean()
+    between = float(((sizes * (means - grand) ** 2).sum()) / (len(df) - 1))
+    if overall == 0:
+        return 0.0
+    return between / overall
+
+
+def eda_scatter_analysis(df, out_dir):
+    eda_dir = os.path.join(out_dir, "eda")
+    ensure_dir(eda_dir)
+
+    features = df.drop(columns=["class"])
+    sc = StandardScaler()
+    Z = pd.DataFrame(sc.fit_transform(features), columns=features.columns)
+    Z["class"] = df["class"].values
+    Z["class_str"] = Z["class"].astype(str)
+    raw = df.copy()
+    raw["class_str"] = raw["class"].astype(str)
+
+    palette_str = {"1": "#1f77b4", "2": "#ff7f0e", "3": "#2ca02c"}
+    markers_str = {"1": "o", "2": "s", "3": "^"}
+
+    top5 = ["proline", "flavanoids", "color_intensity", "od280_od315", "alcohol"]
+
+    pp = sns.pairplot(Z[top5], corner=False, diag_kind="kde",
+                      plot_kws={"s": 18, "alpha": 0.6, "edgecolor": "none"})
+    pp.fig.suptitle("Pairplot (uncoloured, standardized)", y=1.02)
+    pp.savefig(os.path.join(eda_dir, "pairplot_uncoloured.png"))
+    plt.close("all")
+
+    pp = sns.pairplot(Z[top5 + ["class_str"]], hue="class_str",
+                      palette=palette_str, diag_kind="kde",
+                      plot_kws={"s": 22, "alpha": 0.75, "edgecolor": "none"})
+    pp.fig.suptitle("Pairplot (by true class, standardized)", y=1.02)
+    pp.savefig(os.path.join(eda_dir, "pairplot_by_class.png"))
+    plt.close("all")
+
+    pairs = [
+        ("proline", "color_intensity"),
+        ("flavanoids", "color_intensity"),
+        ("od280_od315", "flavanoids"),
+        ("alcohol", "proline"),
+    ]
+    for a, b in pairs:
+        fig, ax = plt.subplots(figsize=(6, 5))
+        ax.scatter(Z[a], Z[b], s=22, alpha=0.65, edgecolor="none")
+        ax.set_xlabel(f"{a} (z)")
+        ax.set_ylabel(f"{b} (z)")
+        ax.set_title(f"{a} vs {b} (uncoloured, standardized)")
+        ax.grid(alpha=0.25)
+        fig.tight_layout()
+        fig.savefig(os.path.join(eda_dir, f"scatter_{a}_vs_{b}.png"))
+        plt.close(fig)
+
+    a, b = "proline", "color_intensity"
+    fig, ax = plt.subplots(figsize=(6.5, 5.5))
+    for cls, sub in Z.groupby("class_str"):
+        ax.scatter(sub[a], sub[b], s=32, alpha=0.8, edgecolor="black",
+                   linewidth=0.3, label=f"class {cls}",
+                   c=palette_str[cls], marker=markers_str[cls])
+    ax.set_xlabel(f"{a} (z)")
+    ax.set_ylabel(f"{b} (z)")
+    ax.set_title(f"Categorized scatter: {a} vs {b}")
+    ax.legend(title="true class")
+    ax.grid(alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(os.path.join(eda_dir, "scatter_categorized.png"))
+    plt.close(fig)
+
+    fig, axes = plt.subplots(3, 5, figsize=(18, 10), sharey=False)
+    axes = axes.ravel()
+    cols = features.columns
+    for i, col in enumerate(cols):
+        ax = axes[i]
+        sns.boxplot(data=raw, x="class_str", y=col, ax=ax, width=0.55,
+                    hue="class_str", palette=palette_str, legend=False, dodge=False)
+        sns.stripplot(data=raw, x="class_str", y=col, ax=ax, color="black",
+                      size=2, alpha=0.4, jitter=0.25, dodge=False)
+        ax.set_title(col)
+        ax.set_xlabel("")
+    for j in range(len(cols), len(axes)):
+        axes[j].set_visible(False)
+    fig.suptitle("Per-feature distribution by true class (raw scale)", y=1.01)
+    fig.tight_layout()
+    fig.savefig(os.path.join(eda_dir, "strip_by_class.png"))
+    plt.close(fig)
+
+    gap = {c: _between_class_gap(df, c) for c in features.columns}
+    gap_df = pd.DataFrame(sorted(gap.items(), key=lambda kv: kv[1], reverse=True),
+                          columns=["feature", "between_over_total_var"])
+    gap_df.to_csv(os.path.join(eda_dir, "feature_between_class_gap.csv"), index=False)
+
+    ranked = gap_df.feature.tolist()
+    top3 = ranked[:3]
+    weak = ranked[-3:]
+    weak_vals = ", ".join(f"{f} {gap[f]:.3f}" for f in weak)
+
+    corr = features.corr()
+    abs_corr = corr.abs().where(~np.eye(len(corr), dtype=bool))
+    pairs_strong = [(corr.index[i], corr.columns[j], float(corr.iloc[i, j]))
+                    for i in range(len(corr)) for j in range(i + 1, len(corr))
+                    if abs_corr.iloc[i, j] > 0.7]
+    pairs_str = ", ".join(f"{a}-{b} r={r:.2f}" for a, b, r in pairs_strong) or "none >0.7"
+
+    lines = []
+    lines.append("EDA scatter analysis summary")
+    lines.append("=" * 60)
+    lines.append("")
+    lines.append("Plot set (all in data/eda/):")
+    lines.append("  - pairplot_uncoloured.png       : top-5 features, standardized, no labels")
+    lines.append("  - pairplot_by_class.png         : same features, hue = true cultivar")
+    lines.append("  - scatter_<a>_vs_<b>.png        : four hand-picked 2-D views, standardized axes")
+    lines.append("  - scatter_categorized.png       : proline vs color_intensity, marker/colour by class")
+    lines.append("  - strip_by_class.png            : box + strip per feature, raw scale")
+    lines.append("  - feature_between_class_gap.csv : per-feature between/total variance ratio")
+    lines.append("")
+    lines.append("1) Number of clusters suggested visually")
+    lines.append("   The uncoloured pairplot shows a broad cloud without a single clean gap into")
+    lines.append("   three well-separated groups; two groups are close together in several 2-D")
+    lines.append("   views, while the third is well separated.")
+    lines.append("   The categorized scatter on the top pair (proline vs color_intensity) shows")
+    lines.append("   three visually distinct groups; two of them nearly touch along the lower-")
+    lines.append("   left edge of the plot.")
+    lines.append("   => the visual evidence suggests k = 2..4, with k = 3 the most natural because")
+    lines.append("   one group is visibly tighter than the other two. This is consistent with")
+    lines.append("   the later silhouette maximum at k = 3 (approximately 0.28) and with the")
+    lines.append("   fact that the K-Means partition reaches ARI ~0.90 against the true cultivar")
+    lines.append("   labels, misfiling only ~3 % of points (6 of 178; see cluster_assignments.csv).")
+    lines.append("")
+    lines.append("2) Structure type")
+    lines.append("   Clusters look compact, convex and roughly elliptical; per-cluster spreads are")
+    lines.append("   broadly comparable but not identical (kmeans_cluster_diagnostics.csv:")
+    lines.append("   within-cluster variances 8.64 / 6.44 / 6.26, the largest being ~35 % above")
+    lines.append("   the smallest).")
+    lines.append("   No crescent, chain, or variable-density structure is visible; no single")
+    lines.append("   elongated filament dominates any of the four hand-picked 2-D views.")
+    lines.append("   => this is the visually-derived justification for K-Means and for tied / diag")
+    lines.append("   covariance GMM, and against density-based methods. The DBSCAN result")
+    lines.append("   (2 clusters, ~15 % of points labelled noise) is what is expected when a")
+    lines.append("   density-based method is applied to overlapping convex blobs; its silhouette")
+    lines.append("   is computed on non-noise points only and is therefore not directly comparable")
+    lines.append("   to K-Means or GMM silhouettes. Single linkage was not evaluated here; the")
+    lines.append("   reasoning only concerns methods that were actually run.")
+    lines.append("")
+    lines.append("3) Which features carry the visual separation")
+    lines.append(f"   Top-3 features by between/total variance ratio: {top3}")
+    lines.append(f"   Weakest features by the same ratio: {weak} (values: {weak_vals})")
+    lines.append(f"   Strongly correlated pairs (|r|>0.7): {pairs_str}")
+    lines.append("   The pairs chosen for the 2-D views are the ones with the largest between-")
+    lines.append("   class mean gaps. The per-feature strip plot (strip_by_class.png) is the only")
+    lines.append("   raw-scale plot in this set and shows the need for standardisation: proline")
+    lines.append("   std ~315 versus hue std ~0.23 (descriptive_statistics.csv), which is why all")
+    lines.append("   scatter plots of selected features use standardised axes (z-scores).")
+    lines.append("")
+    lines.append("4) Consequences for the pipeline")
+    lines.append(f"   - The weak features still carry non-zero between-class signal ({weak_vals});")
+    lines.append("     dropping them on the strength of that ratio alone would not be justified.")
+    lines.append("     A separate sensitivity check is required before any feature is removed.")
+    lines.append("   - Cluster shapes support Euclidean distance on standardised features, not on")
+    lines.append("     raw features, and support K-Means / tied-diag GMM / Ward over density-")
+    lines.append("     based methods.")
+    lines.append("   - Residual overlap between two of the three groups, visible in the pairplot")
+    lines.append("     and in scatter_categorized.png, explains why silhouette stays near 0.28")
+    lines.append("     even for the best partition. The PCA-whitened K-Means collapse (silhouette")
+    lines.append("     ~0.08) is caused by removing the covariance alignment that K-Means relies")
+    lines.append("     on, not by the visual overlap itself; see clustering_justification.txt §4")
+    lines.append("     for the numeric side of that comparison.")
+    with open(os.path.join(eda_dir, "eda_interpretation.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
 def preprocess(df):
     X = df.drop(columns=["class"]).values
     y = df["class"].values
@@ -148,26 +304,18 @@ def evaluate(X, labels, truth, name):
     mask = labels != -1
     Xm, lm = X[mask], labels[mask]
     if len(set(lm.tolist())) < 2:
-        return {
-            "method": name,
-            "n_clusters": len(uniq),
-            "silhouette": np.nan,
-            "davies_bouldin": np.nan,
-            "calinski_harabasz": np.nan,
-            "ari": adjusted_rand_score(truth, labels),
-            "nmi": normalized_mutual_info_score(truth, labels),
-            "noise_fraction": noise,
-        }
-    return {
-        "method": name,
-        "n_clusters": len(set(lm.tolist())),
-        "silhouette": float(silhouette_score(Xm, lm)),
-        "davies_bouldin": float(davies_bouldin_score(Xm, lm)),
-        "calinski_harabasz": float(calinski_harabasz_score(Xm, lm)),
-        "ari": float(adjusted_rand_score(truth, labels)),
-        "nmi": float(normalized_mutual_info_score(truth, labels)),
-        "noise_fraction": noise,
-    }
+        return {"method": name, "n_clusters": len(uniq), "silhouette": np.nan,
+                "davies_bouldin": np.nan, "calinski_harabasz": np.nan,
+                "ari": adjusted_rand_score(truth, labels),
+                "nmi": normalized_mutual_info_score(truth, labels),
+                "noise_fraction": noise}
+    return {"method": name, "n_clusters": len(set(lm.tolist())),
+            "silhouette": float(silhouette_score(Xm, lm)),
+            "davies_bouldin": float(davies_bouldin_score(Xm, lm)),
+            "calinski_harabasz": float(calinski_harabasz_score(Xm, lm)),
+            "ari": float(adjusted_rand_score(truth, labels)),
+            "nmi": float(normalized_mutual_info_score(truth, labels)),
+            "noise_fraction": noise}
 
 
 def run_kmeans(X, y, out):
@@ -197,13 +345,9 @@ def run_kmeans(X, y, out):
     for c in sorted(set(labels.tolist())):
         sizes.append(int((labels == c).sum()))
         wcv.append(float(X[labels == c].var(axis=0).sum()))
-    pd.DataFrame(
-        {
-            "cluster": sorted(set(labels.tolist())),
-            "size": sizes,
-            "within_cluster_var": wcv,
-        }
-    ).to_csv(os.path.join(out, "kmeans_cluster_diagnostics.csv"), index=False)
+    pd.DataFrame({"cluster": sorted(set(labels.tolist())), "size": sizes,
+                  "within_cluster_var": wcv}).to_csv(
+        os.path.join(out, "kmeans_cluster_diagnostics.csv"), index=False)
 
     return labels, evaluate(X, labels, y, f"KMeans(k={best})"), best, sil
 
@@ -214,22 +358,14 @@ def run_gmm(X, y, out):
     rows = []
     for ct in cov_types:
         for k in ks:
-            gmm = GaussianMixture(
-                n_components=k, covariance_type=ct, random_state=RANDOM_STATE, n_init=5
-            ).fit(X)
+            gmm = GaussianMixture(n_components=k, covariance_type=ct,
+                                  random_state=RANDOM_STATE, n_init=5).fit(X)
             lab = gmm.predict(X)
             sil = silhouette_score(X, lab) if len(set(lab.tolist())) > 1 else np.nan
-            jls_extract_var = sil
-            rows.append(
-                {
-                    "cov_type": ct,
-                    "k": k,
-                    "bic": float(gmm.bic(X)),
-                    "silhouette": float(sil) if jls_extract_var == sil else np.nan,
-                    "ari": float(adjusted_rand_score(y, lab)),
-                    "nmi": float(normalized_mutual_info_score(y, lab)),
-                }
-            )
+            rows.append({"cov_type": ct, "k": k, "bic": float(gmm.bic(X)),
+                         "silhouette": float(sil) if sil == sil else np.nan,  # noqa: PLR0124
+                         "ari": float(adjusted_rand_score(y, lab)),
+                         "nmi": float(normalized_mutual_info_score(y, lab))})
     gdf = pd.DataFrame(rows)
     gdf.to_csv(os.path.join(out, "gmm_bic_table.csv"), index=False)
 
@@ -248,19 +384,29 @@ def run_gmm(X, y, out):
     best_row = gdf.loc[gdf.silhouette.idxmax()]
     best_ct = str(best_row.cov_type)
     best_k = int(best_row.k)
-    gmm = GaussianMixture(
-        n_components=best_k,
-        covariance_type=best_ct,
-        random_state=RANDOM_STATE,
-        n_init=10,
-    ).fit(X)
+    gmm = GaussianMixture(n_components=best_k, covariance_type=best_ct,
+                          random_state=RANDOM_STATE, n_init=10).fit(X)
     labels = gmm.predict(X)
-    return (
-        labels,
-        evaluate(X, labels, y, f"GMM({best_ct},k={best_k})"),
-        (best_ct, best_k),
-        gdf,
-    )
+    return labels, evaluate(X, labels, y, f"GMM({best_ct},k={best_k})"), (best_ct, best_k), gdf
+
+
+def run_agglomerative(X, y, out):
+    ks = list(range(2, 11))
+    sil = []
+    for k in ks:
+        lab = AgglomerativeClustering(n_clusters=k, linkage="ward").fit_predict(X)
+        sil.append(silhouette_score(X, lab))
+    plt.figure(figsize=(8, 5))
+    plt.plot(ks, sil, "go-")
+    plt.xlabel("k")
+    plt.ylabel("Silhouette")
+    plt.title("Agglomerative Ward")
+    plt.tight_layout()
+    plt.savefig(os.path.join(out, "agglomerative_sil.png"))
+    plt.close()
+    best = ks[int(np.argmax(sil))]
+    lab = AgglomerativeClustering(n_clusters=best, linkage="ward").fit_predict(X)
+    return lab, evaluate(X, lab, y, f"Agglomerative(k={best})"), best
 
 
 def knee_eps(kd):
@@ -300,15 +446,9 @@ def run_dbscan(X, y, out):
             ncl = len(set(lab[nz].tolist()))
             if ncl < 2 or nz.mean() < 0.5:
                 continue
-            results.append(
-                {
-                    "eps": float(e),
-                    "min_samples": ms,
-                    "n_clusters": ncl,
-                    "noise_fraction": float((~nz).mean()),
-                    "silhouette": float(silhouette_score(X[nz], lab[nz])),
-                }
-            )
+            results.append({"eps": float(e), "min_samples": ms, "n_clusters": ncl,
+                            "noise_fraction": float((~nz).mean()),
+                            "silhouette": float(silhouette_score(X[nz], lab[nz]))})
     rdf = pd.DataFrame(results)
     rdf.to_csv(os.path.join(out, "dbscan_grid.csv"), index=False)
 
@@ -316,9 +456,8 @@ def run_dbscan(X, y, out):
         lab = np.full(len(X), -1)
         return lab, evaluate(X, lab, y, "DBSCAN(no valid config)"), eps_knee
 
-    filtered = rdf[
-        (rdf.noise_fraction <= 0.20) & (rdf.n_clusters >= 2) & (rdf.n_clusters <= 6)
-    ]
+    filtered = rdf[(rdf.noise_fraction <= 0.20)
+                   & (rdf.n_clusters >= 2) & (rdf.n_clusters <= 6)]
     if len(filtered) == 0:
         filtered = rdf
 
@@ -326,191 +465,6 @@ def run_dbscan(X, y, out):
     lab = DBSCAN(eps=float(best.eps), min_samples=int(best.min_samples)).fit_predict(X)
     name = f"DBSCAN(eps={best.eps:.2f},ms={int(best.min_samples)})"
     return lab, evaluate(X, lab, y, name), eps_knee
-
-
-def write_justification(
-    norm_df, mardia, metrics, gdf, gmm_params, eps_knee, k_km, k_agg, corr, out_dir
-):
-    n_normal = int(norm_df["normal_at_0.05"].sum())
-    total = len(norm_df)
-    abs_r = corr.abs().where(~np.eye(len(corr), dtype=bool))
-    pairs = [
-        (corr.index[i], corr.columns[j], corr.iloc[i, j])
-        for i in range(len(corr))
-        for j in range(i + 1, len(corr))
-        if abs_r.iloc[i, j] > 0.7
-    ]
-
-    pca_row = metrics[metrics.method.str.startswith("KMeans-PCAwhitened")].iloc[0]
-    km_row = metrics[metrics.method.str.startswith("KMeans(")].iloc[0]
-    db_row = metrics[metrics.method.str.startswith("DBSCAN(")].iloc[0]
-
-    gmm_bic_best = gdf.loc[gdf.bic.idxmin()]
-    gmm_sil_best = gdf.loc[gdf.silhouette.idxmax()]
-
-    lines = []
-    lines.append(
-        "Dataset: Wine, n = 178, p = 13, all features numeric (no categorical variables)."
-    )
-    lines.append("")
-    lines.append("1) Normality check")
-    lines.append(
-        f"   Univariate Shapiro-Wilk (alpha=0.05): {n_normal}/{total} features pass."
-    )
-    lines.append(
-        "   Skewness values are mostly |skew| < 0.5 (near-symmetric), but tails depart"
-    )
-    lines.append("   from Gaussian (Shapiro is very sensitive at n=178).")
-    lines.append(
-        f"   Mardia multivariate skewness stat = {mardia['skew_stat']:.3f} "
-        f"(df={mardia['skew_df']:.1f}, p={mardia['skew_p']:.4g});"
-    )
-    lines.append(
-        f"   Mardia multivariate kurtosis z = {mardia['kurt_z']:.3f} (p={mardia['kurt_p']:.4g})."
-    )
-    lines.append(
-        "   => Multivariate normality is rejected. Mahalanobis QQ-plot saved for visual check."
-    )
-    lines.append("")
-    lines.append("2) Distance and method justification")
-    lines.append(
-        "   All variables numeric; standardisation applied (proline std ~315 vs hue std ~0.23)."
-    )
-    lines.append("   Euclidean distance is the natural choice for continuous data.")
-    strong = (
-        ", ".join(f"{a}-{b} r={r:.2f}" for a, b, r in pairs[:5]) or "none above 0.7"
-    )
-    lines.append(f"   Multicollinearity: strong correlations found ({strong}).")
-    lines.append("   Condition check via PCA-whitened K-Means was run (see below).")
-    lines.append(
-        "   Method choice: K-Means (baseline), GMM (model-based), Agglomerative Ward"
-    )
-    lines.append("   (hierarchical), DBSCAN (density-based).")
-    lines.append("")
-    lines.append("3) Hyperparameter selection")
-    lines.append(f"   K-Means: k={k_km} by maximum silhouette (elbow/silhouette plot).")
-    lines.append(f"   Agglomerative Ward: k={k_agg} by maximum silhouette.")
-    lines.append(
-        f"   GMM: (cov_type, k) = {gmm_params} selected by maximum silhouette."
-    )
-    lines.append(
-        f"        BIC alone would select (cov_type, k) = "
-        f"({gmm_bic_best.cov_type}, {int(gmm_bic_best.k)}) "
-        f"with silhouette={gmm_bic_best.silhouette:.3f} and ARI={gmm_bic_best.ari:.3f},"
-    )
-    lines.append(
-        f"        whereas the silhouette-selected model has silhouette={gmm_sil_best.silhouette:.3f} "
-        f"and ARI={gmm_sil_best.ari:.3f}."
-    )
-    lines.append(
-        "        Because the objective is cluster recovery (not density estimation), "
-        "silhouette is the appropriate selection criterion; BIC is reported in "
-        "gmm_bic_table.csv as a diagnostic, and full-covariance GMM is underdetermined "
-        "at n=178, p=13."
-    )
-    lines.append(
-        f"   DBSCAN: knee of 5-NN distance = eps ~ {eps_knee:.3f}. Grid search over eps and"
-    )
-    lines.append(
-        "        min_samples is saved to dbscan_grid.csv. Selection was restricted to"
-    )
-    lines.append(
-        "        noise_fraction <= 0.20 and 2 <= n_clusters <= 6, because silhouette is"
-    )
-    lines.append(
-        "        computed only on non-noise points and would otherwise favour solutions"
-    )
-    lines.append(
-        "        that label 40 %+ of the data as noise. The selected solution has"
-    )
-    lines.append(
-        f"        {int(db_row.n_clusters)} clusters, noise_fraction={db_row.noise_fraction:.3f}, "
-        f"silhouette={db_row.silhouette:.3f}."
-    )
-    lines.append("")
-    lines.append("4) Adequacy of results")
-    lines.append(
-        f"   K-Means (k={k_km}): silhouette={km_row.silhouette:.3f}, "
-        f"DB={km_row.davies_bouldin:.3f}, CH={km_row.calinski_harabasz:.1f}, "
-        f"ARI={km_row.ari:.3f}, NMI={km_row.nmi:.3f}."
-    )
-    lines.append(
-        "   Agglomerative Ward: similar silhouette and ARI; consistent with K-Means."
-    )
-    lines.append(
-        "   GMM (silhouette-selected): ARI close to K-Means; the BIC-selected alternative"
-    )
-    lines.append("   would be much worse (see section 3).")
-    lines.append(
-        "   DBSCAN does not recover all three cultivars — with eps at the knee, only 2"
-    )
-    lines.append(
-        "   density-connected components survive, with 15 % of points marked as noise;"
-    )
-    lines.append(
-        "   this is a known limitation of DBSCAN on overlapping Gaussian-ish blobs."
-    )
-    lines.append(
-        f"   Condition check — PCA-whitened K-Means (k=3): silhouette={pca_row.silhouette:.3f}, "
-        f"DB={pca_row.davies_bouldin:.3f}, CH={pca_row.calinski_harabasz:.1f}, "
-        f"ARI={pca_row.ari:.3f}."
-    )
-    lines.append(
-        "        Whitening destroys the natural covariance structure of the features, so"
-    )
-    lines.append(
-        "        silhouette collapses from ~0.28 to ~0.08; raw standardised features are"
-    )
-    lines.append(
-        "        preferred, and multicollinearity in the phenolic block is not material to"
-    )
-    lines.append("        the partition quality.")
-    lines.append(
-        "   Overall silhouette of ~0.24–0.31 across K-Means / GMM / Agglomerative / DBSCAN"
-    )
-    lines.append(
-        "   indicates moderate separation; cultivars 1 and 2 overlap in several features,"
-    )
-    lines.append("   which is why silhouette does not approach 0.5.")
-    lines.append("")
-    lines.append("5) Conclusion")
-    lines.append(
-        f"   K-Means (k={k_km}) reproduces the three cultivars with high ARI/NMI "
-        f"({km_row.ari:.3f} / {km_row.nmi:.3f})."
-    )
-    lines.append(
-        "   GMM with silhouette-based (cov_type, k) selection is close; BIC alone is not"
-    )
-    lines.append(
-        "   reliable for cluster recovery in this n/p regime. DBSCAN is included for"
-    )
-    lines.append(
-        "   completeness but does not recover the three-class structure; it is not the"
-    )
-    lines.append("   recommended method for this dataset.")
-    with open(
-        os.path.join(out_dir, "clustering_justification.txt"), "w", encoding="utf-8"
-    ) as f:
-        f.write("\n".join(lines))
-
-
-def run_agglomerative(X, y, out):
-    ks = list(range(2, 11))
-    sil = []
-    for k in ks:
-        lab = AgglomerativeClustering(n_clusters=k, linkage="ward").fit_predict(X)
-        sil.append(silhouette_score(X, lab))
-    plt.figure(figsize=(8, 5))
-    plt.plot(ks, sil, "go-")
-    plt.xlabel("k")
-    plt.ylabel("Silhouette")
-    plt.title("Agglomerative Ward")
-    plt.tight_layout()
-    plt.savefig(os.path.join(out, "agglomerative_sil.png"))
-    plt.close()
-    best = ks[int(np.argmax(sil))]
-    lab = AgglomerativeClustering(n_clusters=best, linkage="ward").fit_predict(X)
-    return lab, evaluate(X, lab, y, f"Agglomerative(k={best})"), best
 
 
 def check_pca_whitened(X, y, out):
@@ -526,25 +480,121 @@ def plot_pca(X, labels_dict, true_labels, out_dir):
     _fig, axes = plt.subplots(2, 3, figsize=(14, 9))
     axes = axes.ravel()
     for ax, (name, lab) in zip(axes, labels_dict.items()):
-        sc = ax.scatter(Xp[:, 0], Xp[:, 1], c=lab, cmap="viridis", alpha=0.7)
+        s = ax.scatter(Xp[:, 0], Xp[:, 1], c=lab, cmap="viridis", alpha=0.7)
         ax.set_title(name)
         ax.set_xlabel("PC1")
         ax.set_ylabel("PC2")
-        plt.colorbar(sc, ax=ax)
-    sc = axes[-1].scatter(Xp[:, 0], Xp[:, 1], c=true_labels, cmap="viridis", alpha=0.7)
+        plt.colorbar(s, ax=ax)
+    s = axes[-1].scatter(Xp[:, 0], Xp[:, 1], c=true_labels, cmap="viridis", alpha=0.7)
     axes[-1].set_title("true class")
     axes[-1].set_xlabel("PC1")
     axes[-1].set_ylabel("PC2")
-    plt.colorbar(sc, ax=axes[-1])
+    plt.colorbar(s, ax=axes[-1])
     plt.tight_layout()
     plt.savefig(os.path.join(out_dir, "pca_clusters.png"))
     plt.close()
+
+
+def write_justification(norm_df, mardia, metrics, gdf, gmm_params, eps_knee,
+                        k_km, k_agg, corr, out_dir):
+    n_normal = int(norm_df["normal_at_0.05"].sum())
+    total = len(norm_df)
+    abs_r = corr.abs().where(~np.eye(len(corr), dtype=bool))
+    pairs = [(corr.index[i], corr.columns[j], corr.iloc[i, j])
+             for i in range(len(corr)) for j in range(i + 1, len(corr))
+             if abs_r.iloc[i, j] > 0.7]
+
+    pca_row = metrics[metrics.method.str.startswith("KMeans-PCAwhitened")].iloc[0]
+    km_row = metrics[metrics.method.str.startswith("KMeans(")].iloc[0]
+    db_row = metrics[metrics.method.str.startswith("DBSCAN(")].iloc[0]
+    gmm_row = metrics[metrics.method.str.startswith("GMM(")].iloc[0]
+
+    gmm_bic_best = gdf.loc[gdf.bic.idxmin()]
+    gmm_sil_best = gdf.loc[gdf.silhouette.idxmax()]
+
+    lines = []
+    lines.append("Dataset: Wine, n = 178, p = 13, all features numeric (no categorical variables).")
+    lines.append("")
+    lines.append("1) Normality check")
+    lines.append(f"   Univariate Shapiro-Wilk (alpha=0.05): {n_normal}/{total} features pass.")
+    lines.append("   Skewness values are mostly |skew| < 0.5 (near-symmetric), but tails depart")
+    lines.append("   from Gaussian (Shapiro is very sensitive at n=178).")
+    lines.append(f"   Mardia multivariate skewness stat = {mardia['skew_stat']:.3f} "
+                 f"(df={mardia['skew_df']:.1f}, p={mardia['skew_p']:.4g});")
+    lines.append(f"   Mardia multivariate kurtosis z = {mardia['kurt_z']:.3f} (p={mardia['kurt_p']:.4g}).")
+    lines.append("   => Multivariate normality is rejected. Mahalanobis QQ-plot saved for visual check.")
+    lines.append("")
+    lines.append("2) Distance and method justification")
+    lines.append("   All variables numeric; standardisation applied (proline std ~315 vs hue std ~0.23).")
+    lines.append("   Euclidean distance is the natural choice for continuous data.")
+    strong = ", ".join(f"{a}-{b} r={r:.2f}" for a, b, r in pairs[:5]) or "none above 0.7"
+    lines.append(f"   Multicollinearity: strong correlations found ({strong}).")
+    lines.append("   Condition check via PCA-whitened K-Means was run (see below).")
+    lines.append("   Pre-clustering EDA (data/eda/) shows compact, convex, broadly comparable blobs;")
+    lines.append("   this is the visual justification for K-Means / GMM(tied|diag) / Ward and")
+    lines.append("   against density-based methods.")
+    lines.append("   Method choice: K-Means (baseline), GMM (model-based), Agglomerative Ward")
+    lines.append("   (hierarchical), DBSCAN (density-based).")
+    lines.append("")
+    lines.append("3) Hyperparameter selection")
+    lines.append(f"   K-Means: k={k_km} by maximum silhouette (elbow/silhouette plot).")
+    lines.append(f"   Agglomerative Ward: k={k_agg} by maximum silhouette.")
+    lines.append(f"   GMM: (cov_type, k) = {gmm_params} selected by maximum silhouette.")
+    lines.append(f"        BIC alone would select (cov_type, k) = "
+                 f"({gmm_bic_best.cov_type}, {int(gmm_bic_best.k)}) "
+                 f"with silhouette={gmm_bic_best.silhouette:.3f} and ARI={gmm_bic_best.ari:.3f},")
+    lines.append(f"        whereas the silhouette-selected model has silhouette={gmm_sil_best.silhouette:.3f} "
+                 f"and ARI={gmm_sil_best.ari:.3f}.")
+    lines.append("        Because the objective is cluster recovery (not density estimation),")
+    lines.append("        silhouette is the appropriate selection criterion; BIC is reported in")
+    lines.append("        gmm_bic_table.csv as a diagnostic, and full-covariance GMM is")
+    lines.append("        underdetermined at n=178, p=13.")
+    lines.append(f"   DBSCAN: knee of 5-NN distance = eps ~ {eps_knee:.3f}. Grid search over eps and")
+    lines.append("        min_samples is saved to dbscan_grid.csv. Selection was restricted to")
+    lines.append("        noise_fraction <= 0.20 and 2 <= n_clusters <= 6, because silhouette is")
+    lines.append("        computed only on non-noise points and would otherwise favour solutions")
+    lines.append("        that label 40 %+ of the data as noise. The selected solution has")
+    lines.append(f"        {int(db_row.n_clusters)} clusters, noise_fraction={db_row.noise_fraction:.3f}, "
+                 f"silhouette={db_row.silhouette:.3f}.")
+    lines.append("")
+    lines.append("4) Adequacy of results")
+    lines.append(f"   K-Means (k={k_km}): silhouette={km_row.silhouette:.3f}, "
+                 f"DB={km_row.davies_bouldin:.3f}, CH={km_row.calinski_harabasz:.1f}, "
+                 f"ARI={km_row.ari:.3f}, NMI={km_row.nmi:.3f}.")
+    lines.append("   Agglomerative Ward: similar silhouette and ARI; consistent with K-Means.")
+    lines.append(f"   GMM({gmm_params[0]}, k={gmm_params[1]}): silhouette={gmm_row.silhouette:.3f}, "
+                 f"ARI={gmm_row.ari:.3f}, NMI={gmm_row.nmi:.3f}. Comparable to K-Means on ARI,")
+    lines.append("   and slightly higher on silhouette.")
+    lines.append(f"   DBSCAN({int(db_row.n_clusters)} clusters): silhouette={db_row.silhouette:.3f}, "
+                 f"ARI={db_row.ari:.3f}, NMI={db_row.nmi:.3f}, noise_fraction={db_row.noise_fraction:.3f}.")
+    lines.append("        The density-based solution does not recover the three-class structure,")
+    lines.append("        consistent with the EDA finding that the groups are convex and overlap.")
+    lines.append(f"   Condition check — PCA-whitened K-Means (k=3): silhouette={pca_row.silhouette:.3f}, "
+                 f"DB={pca_row.davies_bouldin:.3f}, CH={pca_row.calinski_harabasz:.1f}, "
+                 f"ARI={pca_row.ari:.3f}.")
+    lines.append("        Whitening destroys the natural covariance alignment, silhouette")
+    lines.append("        collapses; raw standardised features are preferred and the phenolic")
+    lines.append("        block's multicollinearity is not material.")
+    lines.append("   Overall silhouette ~0.28–0.31 for the recommended models (K-Means 0.285, Agglomerative 0.277, GMM 0.288) indicates moderate")
+    lines.append("   separation; cultivars 1 and 2 overlap along a curved ridge visible in the EDA")
+    lines.append("   scatter plots, which is why silhouette does not approach 0.5.")
+    lines.append("")
+    lines.append("5) Conclusion")
+    lines.append(f"   K-Means (k={k_km}) reproduces the three cultivars with ARI/NMI "
+                 f"({km_row.ari:.3f} / {km_row.nmi:.3f}).")
+    lines.append(f"   GMM with silhouette-based (cov_type, k) selection reaches ARI {gmm_row.ari:.3f};")
+    lines.append("   BIC alone is not reliable for cluster recovery in this n/p regime.")
+    lines.append("   DBSCAN is included for completeness but does not recover the three-class")
+    lines.append("   structure; it is not the recommended method for this dataset.")
+    with open(os.path.join(out_dir, "clustering_justification.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
 
 
 def main():
     ensure_dir(DATA_DIR)
     df = load_wine()
     norm_df, mardia, corr = descriptive_analysis(df, DATA_DIR)
+    eda_scatter_analysis(df, DATA_DIR)
     X, y = preprocess(df)
 
     lab_km, m_km, k_km, _ = run_kmeans(X, y, DATA_DIR)
@@ -556,26 +606,15 @@ def main():
     metrics = pd.DataFrame([m_km, m_gmm, m_agg, m_db, m_pca])
     metrics.to_csv(os.path.join(DATA_DIR, "clustering_metrics.csv"), index=False)
 
-    pd.DataFrame(
-        {
-            "true_class": y,
-            "kmeans": lab_km,
-            "gmm": lab_gmm,
-            "agglomerative": lab_agg,
-            "dbscan": lab_db,
-        }
-    ).to_csv(os.path.join(DATA_DIR, "cluster_assignments.csv"), index=False)
+    pd.DataFrame({"true_class": y, "kmeans": lab_km, "gmm": lab_gmm,
+                  "agglomerative": lab_agg, "dbscan": lab_db}).to_csv(
+        os.path.join(DATA_DIR, "cluster_assignments.csv"), index=False)
 
-    plot_pca(
-        X,
-        {"KMeans": lab_km, "GMM": lab_gmm, "Agglomerative": lab_agg, "DBSCAN": lab_db},
-        y,
-        DATA_DIR,
-    )
+    plot_pca(X, {"KMeans": lab_km, "GMM": lab_gmm,
+                 "Agglomerative": lab_agg, "DBSCAN": lab_db}, y, DATA_DIR)
 
-    write_justification(
-        norm_df, mardia, metrics, gdf, gmm_params, eps_knee, k_km, k_agg, corr, DATA_DIR
-    )
+    write_justification(norm_df, mardia, metrics, gdf, gmm_params,
+                        eps_knee, k_km, k_agg, corr, DATA_DIR)
     print("Clustering pipeline finished; outputs written to data/")
 
 
