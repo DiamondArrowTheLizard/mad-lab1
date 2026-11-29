@@ -16,6 +16,7 @@ from sklearn.metrics import (
     calinski_harabasz_score,
     davies_bouldin_score,
     normalized_mutual_info_score,
+    silhouette_samples,
     silhouette_score,
 )
 from sklearn.mixture import GaussianMixture
@@ -28,6 +29,10 @@ DATA_DIR = "data"
 
 def ensure_dir(path):
     os.makedirs(path, exist_ok=True)
+
+
+def _slug(s):
+    return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(s)).strip("_")
 
 
 def load_wine():
@@ -292,9 +297,10 @@ def eda_scatter_analysis(df, out_dir):
 
 
 def preprocess(df):
-    X = df.drop(columns=["class"]).values
+    X_raw = df.drop(columns=["class"]).values
     y = df["class"].values
-    return StandardScaler().fit_transform(X), y
+    X_scaled = StandardScaler().fit_transform(X_raw)
+    return X_scaled, X_raw, y
 
 
 def evaluate(X, labels, truth, name):
@@ -495,6 +501,202 @@ def plot_pca(X, labels_dict, true_labels, out_dir):
     plt.close()
 
 
+def plot_silhouette(sil_samples, labels, method, out_dir):
+    labels = np.asarray(labels)
+    valid = labels != -1
+    unique = sorted(set(labels[valid].tolist()))
+    fig, ax = plt.subplots(figsize=(8, 5))
+    cmap = plt.cm.tab10
+    y_lower = 10
+    for i, c in enumerate(unique):
+        vals = sil_samples[labels == c]
+        vals = np.sort(vals[~np.isnan(vals)])
+        if len(vals) == 0:
+            continue
+        y_upper = y_lower + len(vals)
+        ax.fill_betweenx(np.arange(y_lower, y_upper), 0, vals,
+                        alpha=0.7, color=cmap(i % 10))
+        ax.text(-0.05, y_lower + 0.5 * len(vals), str(c), fontsize=9)
+        y_lower = y_upper + 10
+    ax.axvline(float(np.nanmean(sil_samples)), color="red", linestyle="--",
+              label=f"mean = {np.nanmean(sil_samples):.3f}")
+    ax.set_xlabel("silhouette coefficient")
+    ax.set_ylabel("samples (sorted per cluster)")
+    ax.set_title(f"Silhouette — {method}")
+    ax.legend(loc="best")
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, f"quality_{_slug(method)}_silhouette.png"))
+    plt.close(fig)
+
+
+def assess_quality(X_scaled, X_raw, feature_names, labels_dict, out_dir):
+    quality_dir = os.path.join(out_dir, "quality")
+    ensure_dir(quality_dir)
+
+    summary_rows = []
+    for method, labels in labels_dict.items():
+        labels = np.asarray(labels)
+        noise_mask = labels == -1
+        valid = ~noise_mask
+        unique = sorted(set(labels[valid].tolist()))
+        slug = _slug(method)
+
+        if len(unique) < 2:
+            summary_rows.append({
+                "method": method, "n_clusters": len(unique),
+                "noise_fraction": float(noise_mask.mean()),
+                "size_min": int(np.bincount(labels[valid]).max()) if valid.any() else 0,
+                "size_max": int(np.bincount(labels[valid]).max()) if valid.any() else 0,
+                "size_cv": np.nan, "mean_intra_dist": np.nan, "max_intra_dist": np.nan,
+                "min_between_centroid": np.nan, "mean_between_centroid": np.nan,
+                "min_inter_point_gap": np.nan, "ratio_between_over_intra": np.nan,
+                "silhouette_mean": np.nan, "silhouette_min": np.nan,
+                "silhouette_max": np.nan, "n_negative_sil": 0,
+            })
+            continue
+
+        if valid.any() and len(unique) >= 2:
+            sil_samples = np.full(len(labels), np.nan)
+            sil_samples[valid] = silhouette_samples(X_scaled[valid], labels[valid])
+        else:
+            sil_samples = np.full(len(labels), np.nan)
+
+        centers_z, centers_raw, intra_rows = [], [], []
+        for c in unique:
+            mask = labels == c
+            c_z = X_scaled[mask].mean(axis=0)
+            c_raw = X_raw[mask].mean(axis=0)
+            centers_z.append(c_z)
+            centers_raw.append(c_raw)
+            d = np.linalg.norm(X_scaled[mask] - c_z, axis=1)
+            mask_sil = mask & valid
+            mean_sil = float(np.nanmean(sil_samples[mask_sil])) if mask_sil.any() else np.nan
+            intra_rows.append({
+                "cluster": int(c), "size": int(mask.sum()),
+                "mean_dist_to_centroid": float(d.mean()),
+                "max_dist_to_centroid": float(d.max()),
+                "sum_sq_dist": float((d ** 2).sum()),
+                "mean_silhouette": mean_sil,
+            })
+
+        centers_z = np.array(centers_z)
+        centers_raw = np.array(centers_raw)
+
+        D = np.linalg.norm(centers_z[:, None, :] - centers_z[None, :, :], axis=2)
+        np.fill_diagonal(D, np.inf)
+        min_between = float(D.min())
+        mean_between = float(D[D != np.inf].mean())
+
+        min_inter = np.inf
+        for i, ci in enumerate(unique):
+            for j, cj in enumerate(unique):
+                if i >= j:
+                    continue
+                A = X_scaled[labels == ci]
+                B = X_scaled[labels == cj]
+                dmat = np.linalg.norm(A[:, None, :] - B[None, :, :], axis=2)
+                v = float(dmat.min())
+                min_inter = min(min_inter, v)
+
+        intra_df = pd.DataFrame(intra_rows)
+        sizes = intra_df["size"].values
+        mean_intra = float(np.average(intra_df["mean_dist_to_centroid"], weights=sizes))
+        max_intra = float(intra_df["max_dist_to_centroid"].max())
+
+        intra_df.to_csv(os.path.join(quality_dir, f"quality_{slug}_intra.csv"), index=False)
+        pd.DataFrame(D, index=unique, columns=unique).to_csv(
+            os.path.join(quality_dir, f"quality_{slug}_between.csv"))
+        pd.DataFrame(centers_z, index=unique, columns=feature_names).to_csv(
+            os.path.join(quality_dir, f"quality_{slug}_centers_z.csv"))
+        pd.DataFrame(centers_raw, index=unique, columns=feature_names).to_csv(
+            os.path.join(quality_dir, f"quality_{slug}_centers_raw.csv"))
+        pd.DataFrame({"label": labels, "silhouette": sil_samples}).to_csv(
+            os.path.join(quality_dir, f"quality_{slug}_silhouette.csv"), index=False)
+        plot_silhouette(sil_samples, labels, method, quality_dir)
+
+        summary_rows.append({
+            "method": method, "n_clusters": len(unique),
+            "noise_fraction": float(noise_mask.mean()),
+            "size_min": int(sizes.min()), "size_max": int(sizes.max()),
+            "size_cv": float(sizes.std() / sizes.mean()),
+            "mean_intra_dist": mean_intra, "max_intra_dist": max_intra,
+            "min_between_centroid": min_between, "mean_between_centroid": mean_between,
+            "min_inter_point_gap": float(min_inter),
+            "ratio_between_over_intra": mean_between / mean_intra,
+            "silhouette_mean": float(np.nanmean(sil_samples)),
+            "silhouette_min": float(np.nanmin(sil_samples)),
+            "silhouette_max": float(np.nanmax(sil_samples)),
+            "n_negative_sil": int((sil_samples < 0).sum()),
+        })
+
+    summary = pd.DataFrame(summary_rows)
+    summary.to_csv(os.path.join(quality_dir, "quality_summary.csv"), index=False)
+    return summary
+
+
+def write_quality_report(summary, out_dir):
+    lines = ["Cluster quality assessment", "=" * 60, ""]
+    lines.append("Metrics per method (all distances in standardized 13-D space).")
+    lines.append("")
+    lines.append("Column glossary (quality_summary.csv):")
+    lines.append("  mean_intra_dist           weighted mean of per-cluster point-to-own-centroid distance")
+    lines.append("  max_intra_dist            largest single point-to-centroid distance across clusters")
+    lines.append("  min_between_centroid      smallest centroid-to-centroid distance (separation floor)")
+    lines.append("  mean_between_centroid     mean of all pairwise centroid distances")
+    lines.append("  min_inter_point_gap       single-linkage floor: minimum distance between any two")
+    lines.append("                            points in different clusters")
+    lines.append("  ratio_between_over_intra  mean_between / mean_intra (higher = better separated)")
+    lines.append("  size_cv                   std/mean of cluster sizes (0 = perfectly balanced)")
+    lines.append("  silhouette_* / n_negative_sil  per-sample silhouette statistics")
+    lines.append("  noise_fraction            fraction of points not assigned (DBSCAN only)")
+    lines.append("")
+    lines.append("Per-method output files (all in this directory):")
+    lines.append("  quality_<method>_intra.csv            per-cluster size, mean/max dist, sum_sq, mean sil")
+    lines.append("  quality_<method>_between.csv          centroid-to-centroid distance matrix")
+    lines.append("  quality_<method>_centers_z.csv        centroids in z-space")
+    lines.append("  quality_<method>_centers_raw.csv      centroids in raw feature units")
+    lines.append("  quality_<method>_silhouette.csv       per-sample silhouettes")
+    lines.append("  quality_<method>_silhouette.png       sorted silhouette bar plot")
+    lines.append("")
+    lines.append("Cross-method summary (see quality_summary.csv for full precision):")
+    for _, r in summary.iterrows():
+        if pd.isna(r.get("mean_intra_dist", np.nan)):
+            lines.append(f"  {r['method']}: only {int(r['n_clusters'])} cluster(s), "
+                         f"separation metrics undefined.")
+            continue
+        lines.append(f"  {r['method']}:")
+        lines.append(f"    n_clusters={int(r['n_clusters'])}, noise={r['noise_fraction']:.3f}, "
+                     f"sizes {int(r['size_min'])}..{int(r['size_max'])} (CV {r['size_cv']:.2f})")
+        lines.append(f"    mean_intra={r['mean_intra_dist']:.3f}, max_intra={r['max_intra_dist']:.3f}, "
+                     f"min_between_centroid={r['min_between_centroid']:.3f}, "
+                     f"min_inter_point_gap={r['min_inter_point_gap']:.3f}")
+        lines.append(f"    between/intra={r['ratio_between_over_intra']:.2f}, "
+                     f"sil mean/min/max = {r['silhouette_mean']:.3f}/"
+                     f"{r['silhouette_min']:.3f}/{r['silhouette_max']:.3f}, "
+                     f"n_negative={int(r['n_negative_sil'])}")
+    lines.append("")
+    lines.append("Interpretation")
+    lines.append("  - For methods with n_clusters=3, size_cv quantifies balance; a value near")
+    lines.append("    0.1 indicates comparable cluster sizes, while higher values indicate a")
+    lines.append("    method that split one class into several sub-groups.")
+    lines.append("  - ratio_between_over_intra > 1 means centroid separation exceeds the")
+    lines.append("    average point-to-centroid spread; < 1 means points are, on average,")
+    lines.append("    farther from their centroid than centroids are from each other.")
+    lines.append("  - A small min_inter_point_gap relative to mean_intra_dist marks clusters")
+    lines.append("    that touch in the standardized feature space, i.e. boundary points")
+    lines.append("    whose assignment is essentially arbitrary.")
+    lines.append("  - Negative per-sample silhouette values in")
+    lines.append("    quality_<method>_silhouette.csv identify specific points that sit")
+    lines.append("    closer to a foreign centroid than to their own; these are the points")
+    lines.append("    most likely to be penalised by external metrics such as ARI.")
+    lines.append("  - For DBSCAN, all intra/between/silhouette values are computed only on")
+    lines.append("    non-noise points and are therefore not directly comparable to K-Means,")
+    lines.append("    GMM, or Agglomerative, which cover 100 % of points. The")
+    lines.append("    noise_fraction column makes the difference explicit.")
+    with open(os.path.join(out_dir, "quality_assessment.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
 def write_justification(norm_df, mardia, metrics, gdf, gmm_params, eps_knee,
                         k_km, k_agg, corr, out_dir):
     n_normal = int(norm_df["normal_at_0.05"].sum())
@@ -575,9 +777,12 @@ def write_justification(norm_df, mardia, metrics, gdf, gmm_params, eps_knee,
     lines.append("        Whitening destroys the natural covariance alignment, silhouette")
     lines.append("        collapses; raw standardised features are preferred and the phenolic")
     lines.append("        block's multicollinearity is not material.")
-    lines.append("   Overall silhouette ~0.28–0.31 for the recommended models (K-Means 0.285, Agglomerative 0.277, GMM 0.288) indicates moderate")
-    lines.append("   separation; cultivars 1 and 2 overlap along a curved ridge visible in the EDA")
-    lines.append("   scatter plots, which is why silhouette does not approach 0.5.")
+    lines.append("   Overall silhouette ~0.28–0.29 for the three recommended models "
+                 "(K-Means / Agglomerative / GMM); DBSCAN's reported silhouette (0.311) is "
+                 "computed on 85 % of points and is not directly comparable.")
+    lines.append("   Detailed centroid, compactness, separation and per-sample silhouette")
+    lines.append("   metrics are in data/quality/ (see quality_summary.csv and")
+    lines.append("   quality_assessment.txt).")
     lines.append("")
     lines.append("5) Conclusion")
     lines.append(f"   K-Means (k={k_km}) reproduces the three cultivars with ARI/NMI "
@@ -593,9 +798,10 @@ def write_justification(norm_df, mardia, metrics, gdf, gmm_params, eps_knee,
 def main():
     ensure_dir(DATA_DIR)
     df = load_wine()
+    feature_names = [c for c in df.columns if c != "class"]
     norm_df, mardia, corr = descriptive_analysis(df, DATA_DIR)
     eda_scatter_analysis(df, DATA_DIR)
-    X, y = preprocess(df)
+    X, X_raw, y = preprocess(df)
 
     lab_km, m_km, k_km, _ = run_kmeans(X, y, DATA_DIR)
     lab_gmm, m_gmm, gmm_params, gdf = run_gmm(X, y, DATA_DIR)
@@ -612,6 +818,15 @@ def main():
 
     plot_pca(X, {"KMeans": lab_km, "GMM": lab_gmm,
                  "Agglomerative": lab_agg, "DBSCAN": lab_db}, y, DATA_DIR)
+
+    labels_dict = {
+        m_km["method"]: lab_km,
+        m_gmm["method"]: lab_gmm,
+        m_agg["method"]: lab_agg,
+        m_db["method"]: lab_db,
+    }
+    quality_summary = assess_quality(X, X_raw, feature_names, labels_dict, DATA_DIR)
+    write_quality_report(quality_summary, os.path.join(DATA_DIR, "quality"))
 
     write_justification(norm_df, mardia, metrics, gdf, gmm_params,
                         eps_knee, k_km, k_agg, corr, DATA_DIR)
