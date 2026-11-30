@@ -12,22 +12,66 @@ main.py
 
 import os
 import warnings
+import inspect
 
 import numpy as np
 import pandas as pd
 import matplotlib
-matplotlib.use("Agg")            # без интерактивного окна, только сохранение в файл
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
 
 warnings.filterwarnings("ignore")
 
+
+# ---------------------------------------------------------------------------
+# Импорт factor_analyzer + совместимость со sklearn >= 1.6
+# ---------------------------------------------------------------------------
 try:
     from factor_analyzer import FactorAnalyzer
-    from factor_analyzer.factor_analyzer import calculate_kmo, calculate_bartlett_sphericity
+    from factor_analyzer.factor_analyzer import (
+        calculate_kmo, calculate_bartlett_sphericity,
+    )
     HAS_FA = True
 except ImportError:
     HAS_FA = False
+
+
+def _patch_factor_analyzer_for_sklearn() -> None:
+    """
+    sklearn >= 1.6 переименовал check_array(force_all_finite=...) -> ensure_all_finite.
+    factor_analyzer всё ещё передаёт старый kwarg и падает с TypeError.
+    Патчим ссылку check_array внутри модуля factor_analyzer (не глобально).
+    """
+    if not HAS_FA:
+        return
+    try:
+        import factor_analyzer.factor_analyzer as _fa_mod
+        from sklearn.utils.validation import check_array as _sk_check
+
+        params = inspect.signature(_sk_check).parameters
+        if "force_all_finite" in params or "ensure_all_finite" not in params:
+            return  # патч не требуется
+
+        def _compat_check_array(*args, **kwargs):
+            if "force_all_finite" in kwargs:
+                kwargs["ensure_all_finite"] = kwargs.pop("force_all_finite")
+            return _sk_check(*args, **kwargs)
+
+        _fa_mod.check_array = _compat_check_array
+
+        try:
+            import factor_analyzer.confirmatory_factor_analyzer as _cfa
+            _cfa.check_array = _compat_check_array
+        except Exception:
+            pass
+
+        print("  [compat] factor_analyzer.check_array адаптирован под sklearn>=1.6")
+    except Exception as e:
+        print(f"  [compat] патч не применён: {e}")
+
+
+_patch_factor_analyzer_for_sklearn()
 
 
 OUT_DIR = "data"
@@ -49,7 +93,6 @@ def load_data(path: str = DATA_PATH) -> pd.DataFrame:
 
 
 def prepare_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Кодирование категорий и производные признаки."""
     d = df.copy()
     d["Sex_male"] = (d["Sex"] == "male").astype(int)
     d["Embarked"] = d["Embarked"].fillna("Unknown")
@@ -145,7 +188,6 @@ def _annotate_loadings(loadings: pd.DataFrame) -> pd.DataFrame:
 
 
 def _heatmap_loadings(loadings: dict) -> None:
-    """Три тепловые карты нагрузок рядом: без вращения / varimax / promax."""
     fig, axes = plt.subplots(1, 3, figsize=(16, 5.5))
     for ax, (name, ld) in zip(axes, loadings.items()):
         v = max(float(np.abs(ld.values).max()), 1.0)
@@ -160,7 +202,6 @@ def _heatmap_loadings(loadings: dict) -> None:
 
 
 def _scatter_grid(scores_df: pd.DataFrame, n_factors: int) -> None:
-    """Матрица N×N: диагональ — гистограммы, вне диагонали — scatter-plot'ы."""
     factor_cols = [f"F{i+1}" for i in range(n_factors)]
     palette = {0: "#d95f5f", 1: "#2a9d8f"}
     labels = {0: "Погиб", 1: "Выжил"}
@@ -203,7 +244,6 @@ def _scatter_grid(scores_df: pd.DataFrame, n_factors: int) -> None:
 
 
 def _scatter_pairs(scores_df: pd.DataFrame, n_factors: int) -> None:
-    """Отдельные укрупнённые графики для первых трёх пар факторов."""
     factor_cols = [f"F{i+1}" for i in range(n_factors)]
     palette = {0: "#d95f5f", 1: "#2a9d8f"}
     labels = {0: "Погиб", 1: "Выжил"}
@@ -247,7 +287,6 @@ def run_factor_analysis(d: pd.DataFrame) -> None:
     print(f"--- Факторный анализ: {X.shape[0]} наблюдений, "
           f"{X.shape[1]} признаков ---")
 
-    # 1) Проверки пригодности
     chi2, p_value = calculate_bartlett_sphericity(X)
     _, kmo_model = calculate_kmo(X)
     print(f"Бартлетт: chi2={chi2:.2f}, p={p_value:.4g} "
@@ -255,7 +294,6 @@ def run_factor_analysis(d: pd.DataFrame) -> None:
     print(f"KMO = {kmo_model:.3f} "
           f"({'приемлемо' if kmo_model >= 0.5 else 'низкое — интерпретировать с осторожностью'})")
 
-    # 2) Собственные значения (Кайзер)
     corr_mat = np.corrcoef(X.values, rowvar=False)
     ev = np.sort(np.linalg.eigvalsh(corr_mat))[::-1]
     ev_series = pd.Series(ev, index=[f"F{i+1}" for i in range(len(ev))])
@@ -265,7 +303,6 @@ def run_factor_analysis(d: pd.DataFrame) -> None:
     n_factors = max(2, min(5, n_factors))
     print(f"Число факторов (Кайзер, >1): {n_factors}")
 
-    # Скри-график
     plt.figure(figsize=(8, 4))
     plt.plot(range(1, len(ev) + 1), ev, "o-")
     plt.axhline(1, color="red", linestyle="--", label="Порог Кайзера = 1")
@@ -279,7 +316,6 @@ def run_factor_analysis(d: pd.DataFrame) -> None:
     plt.savefig(os.path.join(OUT_DIR, "factor_scree_plot.png"), dpi=120)
     plt.close()
 
-    # 3) Модели: без вращения / varimax / promax
     results = {}
     for name, rotation in [("no_rotation", None),
                            ("varimax", "varimax"),
@@ -290,27 +326,22 @@ def run_factor_analysis(d: pd.DataFrame) -> None:
 
     loadings = {name: _loadings_df(fa, FA_FEATURES) for name, fa in results.items()}
 
-    # 4) Сохранение нагрузок (с аннотацией доминирующего фактора)
     for name, ld in loadings.items():
         _annotate_loadings(ld).to_csv(
             os.path.join(OUT_DIR, f"factor_loadings_{name}.csv"))
 
-    # 5) Коммунальности
     communalities = pd.DataFrame(
         {name: fa.get_communalities() for name, fa in results.items()},
         index=FA_FEATURES,
     )
     communalities.round(3).to_csv(os.path.join(OUT_DIR, "factor_communalities.csv"))
 
-    # 6) Тепловые карты нагрузок
     _heatmap_loadings(loadings)
 
-    # 7) Печать нагрузок в консоль
     for name, ld in loadings.items():
         print(f"\nНагрузки ({name}):")
         print(_annotate_loadings(ld).to_string())
 
-    # 8) Факторные оценки (на основе varimax-модели)
     scores = results["varimax"].transform(X)
     scores_df = pd.DataFrame(scores,
                              index=X.index,
@@ -318,7 +349,6 @@ def run_factor_analysis(d: pd.DataFrame) -> None:
     scores_df["Survived"] = d.loc[X.index, "Survived"].values
     scores_df.round(4).to_csv(os.path.join(OUT_DIR, "factor_scores_varimax.csv"))
 
-    # 9) Диаграммы рассеяния
     _scatter_grid(scores_df, n_factors)
     _scatter_pairs(scores_df, n_factors)
 
